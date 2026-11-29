@@ -23,11 +23,28 @@ With --mode all (default) every supplied threshold must pass; with --mode any a
 single passing threshold is enough. If no threshold is supplied for a type, all
 calls of that type pass through unchanged.
 
+Exclude mask (optional):
+    --exclude-bed BED (repeatable) removes a call when at least
+    --exclude-min-overlap (default 0.5) of its length overlaps the union of the
+    supplied BED interval(s). The mask is applied AFTER the duphold thresholds,
+    to both DEL and DUP, and coordinates are 0-based half-open (the same
+    convention as the per-sample BEDs). Typical use: centromere / rDNA / tRNA
+    array masks before building population matrices.
+
 Examples
 --------
 # Tier-1 duphold-strict (DUP all three > 1.3, DEL all three < 0.7):
 python scripts/filterCNV.py --in-dir res/filtered --out-dir res/refilt_tier1 \\
     --preset tier1
+
+# Tier-1 + centromere mask (drop calls with >=50% length in the mask):
+python scripts/filterCNV.py --in-dir res/filtered --out-dir res/refilt_tier1_masked \\
+    --preset tier1 --exclude-bed masks/S_pombe.centromeric.bed
+
+# Multiple masks are unioned; require >=80% of the call inside the mask:
+python scripts/filterCNV.py --in-dir res/filtered --out-dir res/refilt \\
+    --preset tier1 --exclude-bed masks/centromere.bed \\
+    --exclude-bed masks/rDNA.bed --exclude-min-overlap 0.8
 
 # Only constrain the GC-corrected metric, DUP only:
 python scripts/filterCNV.py --in-dir res/filtered --out-dir res/refilt_dhbfc \\
@@ -36,6 +53,8 @@ python scripts/filterCNV.py --in-dir res/filtered --out-dir res/refilt_dhbfc \\
 import argparse
 import json
 import sys
+from bisect import bisect_right
+from collections import defaultdict
 from pathlib import Path
 
 # cnv type and the three duphold fold-change columns (0-based)
@@ -49,6 +68,84 @@ PRESETS = {
     "tier1": dict(dup_dhfc=1.3, dup_dhbfc=1.3, dup_dhffc=1.3,
                   del_dhfc=0.7, del_dhbfc=0.7, del_dhffc=0.7),
 }
+
+
+def read_bed_intervals(path):
+    """Yield (chrom, start, end) from a BED file (0-based, half-open)."""
+    with open(path) as fh:
+        for lineno, line in enumerate(fh, 1):
+            line = line.strip()
+            if not line or line.startswith("#"):
+                continue
+            if line.startswith("track") or line.startswith("browser"):
+                continue
+            fields = line.split("\t")
+            if len(fields) < 3:
+                fields = line.split()
+            if len(fields) < 3:
+                raise ValueError(f"{path}:{lineno}: expected at least 3 columns")
+            chrom = fields[0]
+            if chrom.lower() in ("chrom", "chromosome"):
+                continue
+            if chrom.startswith("track") or chrom.startswith("browser"):
+                continue
+            try:
+                start, end = int(fields[1]), int(fields[2])
+            except ValueError:
+                raise ValueError(
+                    f"{path}:{lineno}: non-integer start/end in BED line")
+            if end < start:
+                raise ValueError(f"{path}:{lineno}: BED end < start")
+            yield chrom, start, end
+
+
+def merge_intervals(intervals):
+    """Merge overlapping/adjacent intervals; input is an iterable of (start, end)."""
+    merged = []
+    for start, end in sorted(intervals):
+        if end <= start:
+            continue
+        if merged and start <= merged[-1][1]:
+            if end > merged[-1][1]:
+                merged[-1] = (merged[-1][0], end)
+        else:
+            merged.append((start, end))
+    return merged
+
+
+class ExcludeMask:
+    """Union of one or more BED files; query the overlap fraction of a call."""
+
+    def __init__(self, bed_paths):
+        raw = defaultdict(list)
+        for path in bed_paths:
+            for chrom, start, end in read_bed_intervals(path):
+                raw[chrom].append((start, end))
+        self._starts = {}
+        self._ends = {}
+        for chrom, intervals in raw.items():
+            merged = merge_intervals(intervals)
+            if not merged:
+                continue
+            self._starts[chrom] = [start for start, _ in merged]
+            self._ends[chrom] = [end for _, end in merged]
+        self.n_intervals = sum(len(v) for v in self._starts.values())
+        self.n_chroms = len(self._starts)
+
+    def overlap_fraction(self, chrom, start, end):
+        """Fraction of [start, end) covered by the mask on `chrom`."""
+        if end <= start:
+            return 0.0
+        starts = self._starts.get(chrom)
+        if not starts:
+            return 0.0
+        ends = self._ends[chrom]
+        i = bisect_right(ends, start)
+        overlap = 0
+        while i < len(starts) and starts[i] < end:
+            overlap += min(end, ends[i]) - max(start, starts[i])
+            i += 1
+        return overlap / (end - start)
 
 
 def build_thresholds(args):
@@ -88,9 +185,14 @@ def passes(cnv_type, dhfc, dhbfc, dhffc, thr, mode):
     return all(checks) if mode == "all" else any(checks)
 
 
-def filter_one_bed(in_path, out_path, thr, mode, keep_types):
-    """Filter one BED. Returns (n_in, n_kept_dup, n_kept_del, n_dropped_bad)."""
-    n_in = n_dup = n_del = n_bad = 0
+def filter_one_bed(in_path, out_path, thr, mode, keep_types,
+                   exclude_mask=None, exclude_min_overlap=0.5):
+    """Filter one BED.
+
+    Returns (n_in, n_kept_dup, n_kept_del, n_bad, n_masked_dup, n_masked_del).
+    Masked counts only include calls that passed the duphold thresholds.
+    """
+    n_in = n_dup = n_del = n_bad = n_mask_dup = n_mask_del = 0
     with open(in_path) as fi, open(out_path, "w") as fo:
         header = fi.readline()
         fo.write(header)
@@ -111,13 +213,27 @@ def filter_one_bed(in_path, out_path, thr, mode, keep_types):
             except (ValueError, IndexError):
                 n_bad += 1
                 continue
-            if passes(cnv_type, dhfc, dhbfc, dhffc, thr, mode):
-                fo.write(line)
-                if cnv_type == "duplication":
-                    n_dup += 1
-                else:
-                    n_del += 1
-    return n_in, n_dup, n_del, n_bad
+            if not passes(cnv_type, dhfc, dhbfc, dhffc, thr, mode):
+                continue
+            if exclude_mask is not None:
+                try:
+                    chrom = x[0]
+                    start, end = int(x[1]), int(x[2])
+                except (ValueError, IndexError):
+                    n_bad += 1
+                    continue
+                if exclude_mask.overlap_fraction(chrom, start, end) >= exclude_min_overlap:
+                    if cnv_type == "duplication":
+                        n_mask_dup += 1
+                    else:
+                        n_mask_del += 1
+                    continue
+            fo.write(line)
+            if cnv_type == "duplication":
+                n_dup += 1
+            else:
+                n_del += 1
+    return n_in, n_dup, n_del, n_bad, n_mask_dup, n_mask_del
 
 
 def main():
@@ -151,6 +267,15 @@ def main():
                     help="DEL keep iff dhbfc < this")
     ap.add_argument("--del-dhffc", type=float, dest="del_dhffc",
                     help="DEL keep iff dhffc < this")
+    # Region-level exclude mask
+    ap.add_argument("--exclude-bed", dest="exclude_bed", action="append",
+                    metavar="BED",
+                    help="BED of regions to exclude (0-based, half-open); "
+                         "repeat to supply multiple BEDs (union is used)")
+    ap.add_argument("--exclude-min-overlap", dest="exclude_min_overlap",
+                    type=float, default=0.5,
+                    help="Drop a call when at least this fraction of its length "
+                         "overlaps the exclude BED(s)")
     args = ap.parse_args()
 
     in_dir = Path(args.in_dir)
@@ -158,6 +283,16 @@ def main():
     if not in_dir.is_dir():
         ap.error(f"--in-dir not found: {in_dir}")
     out_dir.mkdir(parents=True, exist_ok=True)
+
+    if not (0.0 < args.exclude_min_overlap <= 1.0):
+        ap.error("--exclude-min-overlap must be > 0 and <= 1")
+
+    exclude_mask = None
+    if args.exclude_bed:
+        for bed in args.exclude_bed:
+            if not Path(bed).is_file():
+                ap.error(f"--exclude-bed not found: {bed}")
+        exclude_mask = ExcludeMask(args.exclude_bed)
 
     thr = build_thresholds(args)
     keep_types = set(args.types)
@@ -172,18 +307,31 @@ def main():
     print(f"[info] thresholds: {thr}", flush=True)
     print(f"[info] mode={args.mode} keep_types={sorted(keep_types)} "
           f"samples={len(sample_names)}", flush=True)
+    if exclude_mask is not None:
+        print(f"[info] exclude_beds={args.exclude_bed} "
+              f"exclude_min_overlap={args.exclude_min_overlap} "
+              f"mask_intervals={exclude_mask.n_intervals} "
+              f"mask_chroms={exclude_mask.n_chroms}", flush=True)
+    else:
+        print("[info] no exclude bed supplied; mask step skipped", flush=True)
 
     log_rows = []
     tot_in = tot_dup = tot_del = tot_bad = 0
+    tot_mask_dup = tot_mask_del = 0
     for i, s in enumerate(sample_names, 1):
         ip = in_dir / f"{s}.bed"
         if not ip.exists():
             print(f"[warn] missing {ip}", flush=True)
             continue
         op = out_dir / f"{s}.bed"
-        n_in, n_dup, n_del, n_bad = filter_one_bed(ip, op, thr, args.mode, keep_types)
+        n_in, n_dup, n_del, n_bad, n_mask_dup, n_mask_del = filter_one_bed(
+            ip, op, thr, args.mode, keep_types,
+            exclude_mask=exclude_mask,
+            exclude_min_overlap=args.exclude_min_overlap)
         tot_in += n_in; tot_dup += n_dup; tot_del += n_del; tot_bad += n_bad
-        log_rows.append((s, n_in, n_dup, n_del, n_dup + n_del, n_bad))
+        tot_mask_dup += n_mask_dup; tot_mask_del += n_mask_del
+        log_rows.append((s, n_in, n_dup, n_del, n_dup + n_del, n_bad,
+                         n_mask_dup, n_mask_del, n_mask_dup + n_mask_del))
         if i % 100 == 0 or i == len(sample_names):
             print(f"[info] filtered {i}/{len(sample_names)}", flush=True)
 
@@ -193,15 +341,23 @@ def main():
         f.write("# filterCNV.py parameters: "
                 + json.dumps({"in_dir": str(in_dir), "mode": args.mode,
                               "preset": args.preset, "types": sorted(keep_types),
-                              "thresholds": thr}) + "\n")
-        f.write("sample\tn_in\tn_kept_dup\tn_kept_del\tn_kept_total\tn_dropped_unparsed\n")
+                              "thresholds": thr,
+                              "exclude_beds": args.exclude_bed or [],
+                              "exclude_min_overlap": args.exclude_min_overlap})
+                + "\n")
+        f.write("sample\tn_in\tn_kept_dup\tn_kept_del\tn_kept_total\t"
+                "n_dropped_unparsed\tn_masked_dup\tn_masked_del\tn_masked_total\n")
         for r in log_rows:
             f.write("\t".join(str(v) for v in r) + "\n")
         f.write("\t".join(["TOTAL", str(tot_in), str(tot_dup), str(tot_del),
-                           str(tot_dup + tot_del), str(tot_bad)]) + "\n")
+                           str(tot_dup + tot_del), str(tot_bad),
+                           str(tot_mask_dup), str(tot_mask_del),
+                           str(tot_mask_dup + tot_mask_del)]) + "\n")
 
     print(f"[done] in={tot_in} kept_dup={tot_dup} kept_del={tot_del} "
-          f"kept_total={tot_dup + tot_del} dropped_unparsed={tot_bad}", flush=True)
+          f"kept_total={tot_dup + tot_del} masked_dup={tot_mask_dup} "
+          f"masked_del={tot_mask_del} masked_total={tot_mask_dup + tot_mask_del} "
+          f"dropped_unparsed={tot_bad}", flush=True)
     print(f"[done] per-sample log -> {log_path}", flush=True)
 
 
