@@ -4,15 +4,29 @@
 Split out of the Snakemake workflow so each species can be merged with its own
 overlap parameters, typically after per-sample refiltering with filterCNV.py.
 
-Reuses the same merge core as the old in-workflow populationMatrix.py
-(utils.mergeCNVFromTools + calculateOverlapProp4Region). Defaults match the
-original config.yaml (min-overlap 0.75, max-overlap 0.95, length-ratio 0.5,
-freq-threshold 0.8).
+Matrix semantics
+----------------
+Every merged region is defined by the calls that satisfy the merge criteria
+(min reciprocal overlap 0.75, one-sided overlap 0.95, length-ratio 0.5). Each
+per-sample call is assigned to exactly one merged region. The matrices are built
+from that assignment:
+
+- `binary_matrix.tsv`: 1 for samples whose call was merged into the region, 0
+  otherwise.
+- `cn_matrix.tsv`: the member call's CN for present samples, NORMAL_CN=1 for
+  absent samples.
+- `pop_freq`: member samples / total samples (event frequency).
+- `ref_bias_flag`: YES when pop_freq > --freq-threshold (default 0.8).
+
+Overlapping regions remain distinct events; they are not merged post hoc.
+If a sample has multiple member calls in one region (same sample, overlapping
+calls), the call with the largest overlap with the final region is used, then
+the longest call; ties keep the first member encountered.
 
 Note: mergeCNVFromTools is a greedy front-to-back merge, so region boundaries
-depend on the order CNVs are fed in. By default samples are processed in sorted
-order; pass --samples in the original config order to reproduce a prior matrix
-byte-for-byte.
+and membership depend on the order CNVs are fed in. By default samples are
+processed in sorted order; pass --samples in the original config order to keep
+runs reproducible.
 
 Input: per-sample BEDs (default res/filtered/). The first 4 columns
 (chromosome, start, end, cn) are used; the header line is skipped.
@@ -24,12 +38,13 @@ Both carry columns: chrom start end cnv_type pop_freq ref_bias_flag <samples...>
 """
 import argparse
 import sys
+from collections import defaultdict
 from pathlib import Path
 
 # Resolve FissionCNV/scripts (this file's directory) for utils import.
 SCRIPT_DIR = Path(__file__).resolve().parent
 sys.path.insert(0, str(SCRIPT_DIR))
-from utils import mergeCNVFromTools, calculateOverlapProp4Region, NORMAL_CN
+from utils import mergeCNVFromTools, NORMAL_CN
 
 # Defaults mirror the original config.yaml merge block.
 DEF_MIN_OVERLAP = 0.75
@@ -38,31 +53,45 @@ DEF_LENGTH_RATIO = 0.5
 DEF_FREQ_THRESHOLD = 0.8
 
 
-def load_per_sample_cnvs(in_dir, sample_names):
-    """Return (sample -> [[chrom,start,end,cn],...], flat list with sample col)."""
-    sample_cnvs = {}
+def load_cnvs(in_dir, sample_names):
+    """Return the flat list of calls as [chrom, start, end, cn, sample]."""
     all_cnvs = []
     for s in sample_names:
         p = in_dir / f"{s}.bed"
-        rows = []
-        if p.exists():
-            with open(p) as f:
-                for line in f:
-                    if line.startswith("chrom"):
-                        continue
-                    x = line.rstrip("\n").split("\t")
-                    if len(x) < 4:
-                        continue
-                    chrom, start, end, cn = x[0], int(x[1]), int(x[2]), int(x[3])
-                    rows.append([chrom, start, end, cn])
-                    all_cnvs.append([chrom, start, end, cn, s])
-        else:
+        if not p.exists():
             print(f"[warn] missing {p}", flush=True)
-        sample_cnvs[s] = rows
-    return sample_cnvs, all_cnvs
+            continue
+        with open(p) as f:
+            for line in f:
+                if line.startswith("chrom"):
+                    continue
+                x = line.rstrip("\n").split("\t")
+                if len(x) < 4:
+                    continue
+                chrom, start, end, cn = x[0], int(x[1]), int(x[2]), int(x[3])
+                all_cnvs.append([chrom, start, end, cn, s])
+    return all_cnvs
 
 
-def build_matrices(sample_cnvs, all_cnvs, sample_names, out_dir,
+def _best_member_call(region, calls):
+    """Pick the member call that best represents `region` for one sample.
+
+    Preference: largest overlap with the final region, then longest call.
+    Ties keep the first member encountered (deterministic given input order).
+    """
+    start, end = region[1], region[2]
+    best = None
+    best_key = None
+    for c in calls:
+        overlap = max(0, min(end, c[2]) - max(start, c[1]))
+        key = (overlap, c[2] - c[1])
+        if best_key is None or key > best_key:
+            best_key = key
+            best = c
+    return best
+
+
+def build_matrices(all_cnvs, sample_names, out_dir,
                    min_overlap, max_overlap, length_ratio, freq_threshold):
     cnv_for_merge = [[c[0], c[1], c[2], c[3], c[4]] for c in all_cnvs]
     unified = mergeCNVFromTools(
@@ -70,8 +99,10 @@ def build_matrices(sample_cnvs, all_cnvs, sample_names, out_dir,
         min_threshold=min_overlap,
         max_threshold=max_overlap,
         length_ratio_limit=length_ratio,
+        return_members=True,
     )
-    # unified: [chrom, start, end, cn, samples_str, sample_count, accumScore]
+    # unified: [chrom, start, end, cn, samples_str, sample_count, accumScore,
+    #           members]
     out_dir.mkdir(parents=True, exist_ok=True)
     out_cn = out_dir / "cn_matrix.tsv"
     out_bin = out_dir / "binary_matrix.tsv"
@@ -84,21 +115,24 @@ def build_matrices(sample_cnvs, all_cnvs, sample_names, out_dir,
         for region in unified:
             chrom, start, end, cn = region[0], region[1], region[2], region[3]
             cnv_type = "DEL" if cn < NORMAL_CN else "DUP"
-            region_coord = [chrom, start, end]
+            members = region[7]
+            if members is None:
+                raise RuntimeError("mergeCNVFromTools did not return members")
+            by_sample = defaultdict(list)
+            for m in members:
+                by_sample[m[4]].append(m)
+
             cn_row, bin_row = [], []
             for s in sample_names:
-                found_cn, found = NORMAL_CN, 0
-                for c in sample_cnvs[s]:
-                    if c[0] != chrom:
-                        continue
-                    overlap, p1, p2 = calculateOverlapProp4Region(region_coord, [c[0], c[1], c[2]])
-                    if min(p1, p2) > min_overlap or max(p1, p2) > max_overlap:
-                        if (c[3] < NORMAL_CN and cn < NORMAL_CN) or \
-                           (c[3] > NORMAL_CN and cn > NORMAL_CN):
-                            found_cn, found = c[3], 1
-                            break
-                cn_row.append(str(found_cn))
-                bin_row.append(str(found))
+                calls = by_sample.get(s)
+                if calls:
+                    best = _best_member_call(region, calls)
+                    cn_row.append(str(best[3]))
+                    bin_row.append("1")
+                else:
+                    cn_row.append(str(NORMAL_CN))
+                    bin_row.append("0")
+
             pop_freq = round(sum(int(x) for x in bin_row) / n, 4) if n else 0.0
             ref_bias = "YES" if pop_freq > freq_threshold else "NO"
             prefix = [chrom, str(start), str(end), cnv_type, str(pop_freq), ref_bias]
@@ -109,7 +143,7 @@ def build_matrices(sample_cnvs, all_cnvs, sample_names, out_dir,
 
 def main():
     ap = argparse.ArgumentParser(
-        description="Cross-sample CNV merge into population CN/binary matrices.",
+        description="Cross-sample CNV merge into event-level population CN/binary matrices.",
         formatter_class=argparse.ArgumentDefaultsHelpFormatter)
     ap.add_argument("--in-dir", default="res/filtered",
                     help="Directory of per-sample BEDs to merge")
@@ -144,10 +178,10 @@ def main():
           f"length_ratio={args.length_ratio} freq_threshold={args.freq_threshold}",
           flush=True)
 
-    sample_cnvs, all_cnvs = load_per_sample_cnvs(in_dir, sample_names)
+    all_cnvs = load_cnvs(in_dir, sample_names)
     print(f"[info] cross-sample merge of {len(all_cnvs)} CNV records", flush=True)
     out_cn, out_bin, n_regions = build_matrices(
-        sample_cnvs, all_cnvs, sample_names, out_dir,
+        all_cnvs, sample_names, out_dir,
         args.min_overlap, args.max_overlap, args.length_ratio, args.freq_threshold)
     print(f"[done] {n_regions} unified regions", flush=True)
     print(f"[done] {out_cn}", flush=True)

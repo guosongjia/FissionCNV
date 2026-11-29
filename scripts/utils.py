@@ -162,8 +162,15 @@ def resolveConflictCNVs(cnvList):
 PRECISE_TOOLS = {'smoove', 'delly'}
 
 
-def mergeCNVFromTools(cnvList, min_threshold=0.75, max_threshold=0.95, length_ratio_limit=None):
-    """ Merge CNV results from different tools
+def mergeCNVFromTools(cnvList, min_threshold=0.75, max_threshold=0.95, length_ratio_limit=None,
+                      return_members=False):
+    """ Merge CNV results from different tools / samples.
+
+    When return_members=True, each merged region gets an extra final element:
+    a list of the original member calls [chrom, start, end, cn, label] that
+    were merged into it. This lets callers build presence/CN matrices from the
+    merge assignment itself instead of re-scanning all calls afterwards.
+
     >>> mergeCNVFromTools([['chr1',0,1000,0,'smoove'], ['chr1',100,1000,0,'delly'], ['chr2',0,1000,0,'cnvkit']])
     [['chr1', 0, 1000, 0, 'delly,smoove', 2, 90.0], ['chr2', 0, 1000, 0, 'cnvkit', 1, 0.0]]
     """
@@ -176,6 +183,7 @@ def mergeCNVFromTools(cnvList, min_threshold=0.75, max_threshold=0.95, length_ra
         count = 0
         accumLen = 0
         tmpCN = [cnv1[3]]
+        members = [cnv1[:]] if return_members else None
         for i, cnv2 in enumerate(cnvs3):
             overlap, prop1, prop2 = calculateOverlapProp(cnv1[:4], cnv2[:4])
             if min(prop1, prop2) > min_threshold or max(prop1, prop2) > max_threshold:
@@ -197,6 +205,8 @@ def mergeCNVFromTools(cnvList, min_threshold=0.75, max_threshold=0.95, length_ra
                 accumLen += overlap
                 count += 1
                 tmpCN.append(cnv2[3])
+                if return_members:
+                    members.append(cnv2[:])
 
         tools = set(cnv1[-1].split(','))
         cnv1[-1] = ",".join(tools)
@@ -204,6 +214,8 @@ def mergeCNVFromTools(cnvList, min_threshold=0.75, max_threshold=0.95, length_ra
         cnv1[3] = max(tmpCN, key=tmpCN.count)
         accumFold = round(accumLen * 100 / (int(cnv1[2]) - int(cnv1[1])), 1)
         cnv1.append(accumFold)
+        if return_members:
+            cnv1.append(members)
         mergedCnvs.append(cnv1)
         cnvList = cnvs2[:]
     return mergedCnvs
